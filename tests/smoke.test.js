@@ -67,6 +67,18 @@ try {
     assert.ok(listText.includes(t), `Expected tool ${t}`);
   }
   console.log("PASS: /mcp tools/list (plain JSON response)");
+  console.log(`INFO: tools/list payload = ${listText.length} chars`);
+  assert.ok(listText.length < 14000, "tools/list payload should stay compact");
+
+  const initRes = await rpc(10, "initialize", {
+    protocolVersion: "2025-03-26",
+    capabilities: {},
+    clientInfo: { name: "test", version: "1" },
+  });
+  const initText = await initRes.text();
+  assert.ok(initText.includes("instructions"), "initialize must carry instructions");
+  assert.ok(initText.includes("emojis"), "instructions must contain the no-emoji rule");
+  console.log("PASS: server instructions delivered on initialize");
 
   const aliasRes = await fetch(`${base}/`, {
     method: "POST",
@@ -128,7 +140,8 @@ try {
     headers: { "Content-Type": "application/json", "X-Bridge-Token": token },
     body: JSON.stringify({ id: batchCmd.id, ok: true, result: { results: [{ ok: true }, { ok: true }] } }),
   });
-  assert.ok(JSON.stringify(await (await batchPromise).json()).includes("results"));
+  const batchOut = await (await batchPromise).json();
+  assert.equal(batchOut.result.content[0].text, '["ok","ok"]');
   console.log("PASS: batch tool round trip");
 } finally {
   child.kill();
