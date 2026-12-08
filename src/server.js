@@ -3,6 +3,7 @@ import express from "express";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { registerStudioTools } from "./tools.js";
+import { INSTRUCTIONS } from "./rules.js";
 
 const PORT = parseInt(process.env.PORT || "3000", 10);
 const BRIDGE_TOKEN = process.env.BRIDGE_TOKEN || "";
@@ -244,10 +245,10 @@ async function handleMcpPost(req, res) {
     });
   }
 
-  const server = new McpServer({
-    name: "roblox-studio-gemini-bridge",
-    version: "1.1.0",
-  });
+  const server = new McpServer(
+    { name: "roblox-studio-gemini-bridge", version: "1.2.0" },
+    { instructions: INSTRUCTIONS }
+  );
   registerStudioTools(server, bridge);
 
   const transport = new StreamableHTTPServerTransport({
