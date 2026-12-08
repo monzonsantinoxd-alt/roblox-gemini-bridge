@@ -6,523 +6,440 @@ import {
 } from "./imageProcessor.js";
 import { parseObj } from "./objParser.js";
 import { searchCreatorStore } from "./robloxCatalog.js";
+import { SHORT_RULES } from "./rules.js";
+
+const MAX_CHARS = 16000;
+
+function prune(v) {
+  if (v === null || v === undefined || v === "") return undefined;
+  if (typeof v === "number") return Number.isInteger(v) ? v : Math.round(v * 1000) / 1000;
+  if (Array.isArray(v)) {
+    const a = v.map(prune).filter((x) => x !== undefined);
+    return a.length ? a : undefined;
+  }
+  if (typeof v === "object") {
+    const o = {};
+    for (const [k, x] of Object.entries(v)) {
+      const p = prune(x);
+      if (p !== undefined) o[k] = p;
+    }
+    return Object.keys(o).length ? o : undefined;
+  }
+  return v;
+}
+
+function clip(text) {
+  if (text.length <= MAX_CHARS) return text;
+  return `${text.slice(0, MAX_CHARS)}\n[cortado: ${text.length - MAX_CHARS} chars mas, acotá la consulta]`;
+}
 
 function textResult(data) {
-  return {
-    content: [
-      {
-        type: "text",
-        text: typeof data === "string" ? data : JSON.stringify(data, null, 2),
-      },
-    ],
-  };
+  const p = typeof data === "string" ? data : prune(data);
+  const text = p === undefined ? "ok" : typeof p === "string" ? p : JSON.stringify(p);
+  return { content: [{ type: "text", text: clip(text) }] };
 }
 
 function errorResult(err) {
   return {
     isError: true,
-    content: [
-      {
-        type: "text",
-        text: `Error: ${err instanceof Error ? err.message : String(err)}`,
-      },
-    ],
+    content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }],
   };
 }
 
+function formatTree(node, depth = 0, lines = []) {
+  const extra = node.childCount ? ` +${node.childCount}` : node.truncated ? " ..." : "";
+  lines.push(`${"  ".repeat(depth)}${node.name} [${node.className}]${extra}`);
+  for (const c of node.children ?? []) formatTree(c, depth + 1, lines);
+  return lines;
+}
+
+const LOG_TYPE = {
+  MessageOutput: "out",
+  MessageInfo: "info",
+  MessageWarning: "warn",
+  MessageError: "err",
+};
+
+const vec3 = z.array(z.number()).length(3);
+const face = z.enum(["Top", "Bottom", "Front", "Back", "Left", "Right"]);
+
 export function registerStudioTools(server, bridge) {
-  async function runStudio(action, args = {}, timeoutMs = 25000) {
-    return bridge.dispatch(action, args, timeoutMs);
+  const run = (action, args = {}, timeoutMs = 25000) => bridge.dispatch(action, args, timeoutMs);
+
+  // Registers a tool whose handler returns data (formatted by textResult) or a ready MCP result.
+  function tool(name, description, shape, handler) {
+    server.tool(name, description, shape, async (args) => {
+      try {
+        const out = await handler(args);
+        return out && out.content ? out : textResult(out);
+      } catch (err) {
+        return errorResult(err);
+      }
+    });
   }
 
-  server.tool(
+  tool(
     "studio_status",
-    "Check whether the Roblox Studio plugin is connected, get place name/ID, current selection, and camera info.",
+    `Estado del plugin, place, seleccion y camara. Reglas: ${SHORT_RULES}`,
     {},
     async () => {
-      try {
-        const status = bridge.getStatus();
-        if (!status.pluginConnected) {
-          return textResult({
-            ...status,
-            hint: "Open Roblox Studio, enable Allow HTTP Requests, and click Connect in the Gemini Bridge plugin.",
-          });
-        }
-        const studio = await runStudio("studio_status", {}, 10000);
-        return textResult({ ...status, studio });
-      } catch (err) {
-        return errorResult(err);
+      const status = bridge.getStatus();
+      if (!status.pluginConnected) {
+        return { pluginConnected: false, hint: "Abrí Studio, activá Allow HTTP Requests y tocá Connect en Gemini Bridge." };
       }
+      const studio = await run("studio_status", {}, 10000);
+      return { ...studio, rules: SHORT_RULES };
     }
   );
 
-  server.tool(
+  tool(
     "capture_map_view",
-    "Render a real PNG image of the Roblox Studio map (camera perspective or top-down overhead view) via raycast sampling so you can visually inspect what is built.",
+    "Imagen PNG del mapa por raycast, desde la camara o cenital.",
     {
-      mode: z.enum(["camera", "topdown"]).default("camera").describe("Render from current camera or overhead top-down."),
-      resolution: z.number().int().min(32).max(160).default(96).describe("Sample grid width/height (96 -> 384x384 PNG)."),
-      centerX: z.number().optional().describe("Top-down center X stud coordinate."),
-      centerZ: z.number().optional().describe("Top-down center Z stud coordinate."),
-      rangeStuds: z.number().min(20).max(2000).default(200).describe("Top-down area width/depth in studs."),
+      mode: z.enum(["camera", "topdown"]).default("camera"),
+      resolution: z.number().int().min(32).max(160).default(96),
+      upscale: z.number().int().min(1).max(6).default(3).describe("Aumento del PNG; menos = menos tokens."),
+      centerX: z.number().optional(),
+      centerZ: z.number().optional(),
+      rangeStuds: z.number().min(20).max(2000).default(200),
     },
     async (args) => {
-      try {
-        const res = await runStudio("capture_map_view", args, 30000);
-        const pngBase64 = renderMapGridToPng(res.width, res.height, res.rgbBase64, 4);
-        return {
-          content: [
-            { type: "image", data: pngBase64, mimeType: "image/png" },
-            {
-              type: "text",
-              text: JSON.stringify({
-                mode: args.mode,
-                resolution: `${res.width}x${res.height}`,
-                camera: res.camera,
-                bounds: res.bounds,
-              }),
-            },
-          ],
-        };
-      } catch (err) {
-        return errorResult(err);
+      const res = await run("capture_map_view", args, 30000);
+      const data = renderMapGridToPng(res.width, res.height, res.rgbBase64, args.upscale);
+      const content = [{ type: "image", data, mimeType: "image/png" }];
+      if (args.mode === "topdown" && res.bounds) {
+        content.push({ type: "text", text: JSON.stringify(prune(res.bounds)) });
       }
+      return { content };
     }
   );
 
-  server.tool(
+  tool(
     "set_camera",
-    "Move and aim the Roblox Studio CurrentCamera to a position/lookAt or focus on a specific instance path.",
+    "Mueve la camara de Studio (position+lookAt o focusPath).",
     {
-      position: z.array(z.number()).length(3).optional().describe("[x, y, z] camera position."),
-      lookAt: z.array(z.number()).length(3).optional().describe("[x, y, z] target point to look at."),
-      focusPath: z.string().optional().describe("Instance path (e.g. 'Workspace.SpawnLocation') to frame."),
-      fov: z.number().min(10).max(120).optional().describe("Field of view in degrees."),
+      position: vec3.optional(),
+      lookAt: vec3.optional(),
+      focusPath: z.string().optional(),
+      fov: z.number().min(10).max(120).optional(),
     },
-    async (args) => {
-      try {
-        return textResult(await runStudio("set_camera", args));
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
+    (args) => run("set_camera", args)
   );
 
-  server.tool(
+  tool(
     "raycast",
-    "Perform a raycast in Roblox Workspace to find exact ground height, hit part, normal, and material.",
+    "Raycast en Workspace: punto, normal, material y parte golpeada.",
     {
-      origin: z.array(z.number()).length(3).describe("[x, y, z] ray origin."),
-      direction: z.array(z.number()).length(3).describe("[dx, dy, dz] ray direction & length."),
-      ignorePaths: z.array(z.string()).optional().describe("Instance paths to exclude from raycast."),
+      origin: vec3,
+      direction: vec3.describe("Direccion con largo."),
+      ignorePaths: z.array(z.string()).optional(),
     },
-    async (args) => {
-      try {
-        return textResult(await runStudio("raycast", args));
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
+    (args) => run("raycast", args)
   );
 
-  server.tool(
+  tool(
     "get_tree",
-    "List the Roblox Studio game hierarchy starting at a path (default 'game').",
+    "Jerarquia como texto indentado 'Nombre [Clase] +hijos'. Path = nombres unidos por puntos.",
     {
-      path: z.string().default("game").describe("Root path like 'game', 'Workspace', 'ReplicatedStorage', 'StarterGui'."),
-      depth: z.number().int().min(1).max(8).default(3).describe("Max traversal depth."),
-      limit: z.number().int().min(10).max(500).default(200).describe("Max nodes to return."),
+      path: z.string().default("game"),
+      depth: z.number().int().min(1).max(8).default(2),
+      limit: z.number().int().min(10).max(500).default(80),
     },
-    async (args) => {
-      try {
-        return textResult(await runStudio("get_tree", args));
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
+    async (args) => formatTree(await run("get_tree", args)).join("\n")
   );
 
-  server.tool(
+  tool(
     "inspect_instance",
-    "Inspect full properties, attributes, tags, and children summary of any Roblox instance.",
-    {
-      path: z.string().describe("Dot-separated path, e.g. 'Workspace.Baseplate' or 'StarterGui.MainHUD'."),
-    },
-    async (args) => {
-      try {
-        return textResult(await runStudio("inspect_instance", args));
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
+    "Propiedades comunes, atributos, tags e hijos de una instancia.",
+    { path: z.string() },
+    (args) => run("inspect_instance", args)
   );
 
-  server.tool(
+  tool(
     "create_instance",
-    "Create any Roblox Instance (or nested tree of instances) with properties, attributes, and automatic Undo waypoint.",
+    "Crea una instancia o arbol (children). Valores: Vector3 [x,y,z], Color3 [r,g,b] 0-255, CFrame [x,y,z,rx,ry,rz], UDim2 [xs,xo,ys,yo], Enum 'Enum.Material.Neon'.",
     {
-      className: z.string().describe("Roblox ClassName, e.g. 'Part', 'Model', 'Folder', 'ScreenGui', 'PointLight', 'ParticleEmitter'."),
-      parentPath: z.string().default("Workspace").describe("Parent instance path."),
-      name: z.string().optional().describe("Instance Name."),
-      properties: z.record(z.any()).optional().describe("Properties map (supports Vector3 [x,y,z], Color3 [r,g,b] 0-255, CFrame [x,y,z,rx,ry,rz], UDim2 [xs,xo,ys,yo], Enum 'Enum.Material.Neon')."),
-      attributes: z.record(z.any()).optional().describe("Custom attributes to set."),
-      children: z.array(z.any()).optional().describe("Optional nested child specs with { className, name, properties, attributes, children }."),
+      className: z.string(),
+      parentPath: z.string().default("Workspace"),
+      name: z.string().optional(),
+      properties: z.record(z.any()).optional(),
+      attributes: z.record(z.any()).optional(),
+      children: z.array(z.any()).optional().describe("Specs anidados {className,name,properties,attributes,children}."),
     },
-    async (args) => {
-      try {
-        return textResult(await runStudio("create_instance", args));
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
+    (args) => run("create_instance", args)
   );
 
-  server.tool(
+  tool(
     "set_properties",
-    "Modify properties or attributes on an existing Roblox instance.",
+    "Cambia propiedades o atributos de una instancia.",
     {
-      path: z.string().describe("Target instance path."),
-      properties: z.record(z.any()).optional().describe("Properties to update."),
-      attributes: z.record(z.any()).optional().describe("Attributes to set."),
+      path: z.string(),
+      properties: z.record(z.any()).optional(),
+      attributes: z.record(z.any()).optional(),
     },
-    async (args) => {
-      try {
-        return textResult(await runStudio("set_properties", args));
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
+    (args) => run("set_properties", args)
   );
 
-  server.tool(
-    "delete_instance",
-    "Delete an instance from Roblox Studio (with Undo support).",
-    {
-      path: z.string().describe("Instance path to destroy."),
-    },
-    async (args) => {
-      try {
-        return textResult(await runStudio("delete_instance", args));
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
+  tool("delete_instance", "Borra una instancia (con undo).", { path: z.string() }, (args) =>
+    run("delete_instance", args)
   );
 
-  server.tool(
+  tool(
     "clone_or_move",
-    "Clone or move an existing instance to a new parent and optional new name/CFrame.",
+    "Clona o mueve una instancia a otro padre.",
     {
-      path: z.string().describe("Source instance path."),
-      newParentPath: z.string().describe("Destination parent path."),
-      clone: z.boolean().default(false).describe("True to clone, false to move."),
-      newName: z.string().optional().describe("Optional new name."),
-      position: z.array(z.number()).length(3).optional().describe("Optional [x,y,z] position after move/clone."),
+      path: z.string(),
+      newParentPath: z.string(),
+      clone: z.boolean().default(false),
+      newName: z.string().optional(),
+      position: vec3.optional(),
     },
-    async (args) => {
-      try {
-        return textResult(await runStudio("clone_or_move", args));
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
+    (args) => run("clone_or_move", args)
   );
 
-  server.tool(
+  tool(
     "terrain_edit",
-    "Edit Workspace.Terrain using Roblox Voxel operations (fill_block, fill_ball, fill_cylinder, fill_wedge, clear, generate_heightmap).",
+    "Edita Terrain: fill_block, fill_ball, fill_cylinder, fill_wedge, clear, generate_heightmap.",
     {
       operation: z.enum(["fill_block", "fill_ball", "fill_cylinder", "fill_wedge", "clear", "generate_heightmap"]),
-      material: z.string().default("Grass").describe("Terrain Enum.Material name (Grass, Rock, Sand, Water, Snow, Mud, Slate, Concrete, Air)."),
-      position: z.array(z.number()).length(3).default([0, 0, 0]).describe("Center [x, y, z]."),
-      size: z.array(z.number()).length(3).default([64, 16, 64]).describe("[sx, sy, sz] for block/wedge/heightmap."),
-      radius: z.number().default(16).describe("Radius for ball/cylinder."),
-      height: z.number().default(16).describe("Height for cylinder."),
-      amplitude: z.number().default(24).describe("Max hill height for generate_heightmap."),
-      seed: z.number().default(42).describe("Noise seed for generate_heightmap."),
+      material: z.string().default("Grass"),
+      position: vec3.default([0, 0, 0]),
+      size: vec3.default([64, 16, 64]),
+      radius: z.number().default(16),
+      height: z.number().default(16),
+      amplitude: z.number().default(24),
+      seed: z.number().default(42),
     },
-    async (args) => {
-      try {
-        return textResult(await runStudio("terrain_edit", args, 30000));
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
+    (args) => run("terrain_edit", args, 30000)
   );
 
-  server.tool(
+  tool(
     "set_lighting",
-    "Configure Roblox Lighting properties and post-processing effects (Atmosphere, Sky, Bloom, ColorCorrection, SunRays).",
+    "Configura Lighting y efectos (Atmosphere, Bloom, ColorCorrection, Sky).",
     {
-      lighting: z.record(z.any()).optional().describe("Properties on game.Lighting (ClockTime, Brightness, Ambient, FogEnd, etc.)."),
-      atmosphere: z.record(z.any()).optional().describe("Properties for Lighting.Atmosphere (creates if missing)."),
-      bloom: z.record(z.any()).optional().describe("Properties for Lighting.Bloom."),
-      colorCorrection: z.record(z.any()).optional().describe("Properties for Lighting.ColorCorrection."),
-      sky: z.record(z.any()).optional().describe("Properties for Lighting.Sky."),
+      lighting: z.record(z.any()).optional(),
+      atmosphere: z.record(z.any()).optional(),
+      bloom: z.record(z.any()).optional(),
+      colorCorrection: z.record(z.any()).optional(),
+      sky: z.record(z.any()).optional(),
     },
-    async (args) => {
-      try {
-        return textResult(await runStudio("set_lighting", args));
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
+    (args) => run("set_lighting", args)
   );
 
-  server.tool(
+  tool(
     "script_read",
-    "Read the full Luau source code of a Script, LocalScript, or ModuleScript.",
+    "Lee el codigo de un script. Usá startLine/endLine para no traer todo.",
     {
-      path: z.string().describe("Path to the script."),
+      path: z.string(),
+      startLine: z.number().int().min(1).optional(),
+      endLine: z.number().int().min(1).optional(),
     },
     async (args) => {
-      try {
-        return textResult(await runStudio("script_read", args));
-      } catch (err) {
-        return errorResult(err);
-      }
+      const res = await run("script_read", { path: args.path });
+      const lines = String(res.source ?? "").split("\n");
+      const hasRange = args.startLine || args.endLine;
+      const from = Math.max(1, args.startLine ?? 1);
+      const to = Math.min(lines.length, args.endLine ?? lines.length);
+      const body = lines.slice(from - 1, to).join("\n");
+      const head = hasRange
+        ? `${res.path} [${res.className}] lineas ${from}-${to}/${lines.length}`
+        : `${res.path} [${res.className}] ${lines.length} lineas`;
+      return `${head}\n${body}`;
     }
   );
 
-  server.tool(
+  tool(
     "script_write",
-    "Create or overwrite a Script, LocalScript, or ModuleScript with full Luau source.",
+    "Crea o sobrescribe un script completo. Para cambios chicos usá script_patch.",
     {
-      path: z.string().optional().describe("Existing script path to overwrite."),
-      parentPath: z.string().default("ServerScriptService").describe("Parent path when creating a new script."),
-      name: z.string().optional().describe("Script name when creating."),
+      path: z.string().optional(),
+      parentPath: z.string().default("ServerScriptService"),
+      name: z.string().optional(),
       className: z.enum(["Script", "LocalScript", "ModuleScript"]).default("Script"),
-      source: z.string().describe("Full Luau source code."),
+      source: z.string(),
     },
-    async (args) => {
-      try {
-        return textResult(await runStudio("script_write", args));
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
+    (args) => run("script_write", args)
   );
 
-  server.tool(
+  tool(
     "script_patch",
-    "Replace an exact snippet inside an existing script without rewriting the whole file.",
-    {
-      path: z.string().describe("Path to the script."),
-      target: z.string().describe("Exact text to find in script.Source."),
-      replacement: z.string().describe("Replacement text."),
-    },
-    async (args) => {
-      try {
-        return textResult(await runStudio("script_patch", args));
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
+    "Reemplaza un fragmento exacto dentro de un script.",
+    { path: z.string(), target: z.string(), replacement: z.string() },
+    (args) => run("script_patch", args)
   );
 
-  server.tool(
+  tool(
     "script_search",
-    "Search for text or Lua pattern across all scripts in the Roblox place.",
-    {
-      query: z.string().describe("Substring or pattern to search."),
-      rootPath: z.string().default("game").describe("Root to search under."),
-    },
+    "Busca texto en todos los scripts; devuelve solo las rutas.",
+    { query: z.string(), rootPath: z.string().default("game") },
     async (args) => {
-      try {
-        return textResult(await runStudio("script_search", args));
-      } catch (err) {
-        return errorResult(err);
-      }
+      const res = await run("script_search", args);
+      const list = (res.matches ?? []).map((m) => `${m.path} [${m.className}]`);
+      return list.length ? list.join("\n") : "sin resultados";
     }
   );
 
-  server.tool(
+  tool(
     "execute_luau",
-    "Execute arbitrary Luau code directly inside Roblox Studio with full API access, capturing print/warn output and return values.",
+    "Ejecuta Luau en Studio con acceso total (undo incluido). Devuelve print/warn y valores retornados.",
     {
-      code: z.string().describe("Luau code to run in Studio."),
-      waypointName: z.string().default("Gemini Luau Execution").describe("Undo history label."),
+      code: z.string(),
+      timeoutSec: z.number().int().min(1).max(120).default(20),
+      waypointName: z.string().default("Gemini Luau"),
     },
     async (args) => {
-      try {
-        return textResult(await runStudio("execute_luau", args, 30000));
-      } catch (err) {
-        return errorResult(err);
-      }
+      const res = await run("execute_luau", args, (args.timeoutSec + 10) * 1000);
+      const parts = [];
+      if (res.logs?.length) parts.push(res.logs.join("\n"));
+      const ret = prune(res.returned);
+      if (ret !== undefined) parts.push(`=> ${JSON.stringify(ret)}`);
+      return parts.length ? parts.join("\n") : "ok";
     }
   );
 
-  server.tool(
+  tool(
     "get_console_logs",
-    "Read recent Roblox Studio Output console messages (print, warn, error).",
+    "Ultimos mensajes del Output de Studio.",
     {
-      limit: z.number().int().min(1).max(200).default(50),
-      clear: z.boolean().default(false).describe("Clear the plugin log buffer after reading."),
+      limit: z.number().int().min(1).max(200).default(20),
+      clear: z.boolean().default(false),
     },
     async (args) => {
-      try {
-        return textResult(await runStudio("get_console_logs", args));
-      } catch (err) {
-        return errorResult(err);
-      }
+      const res = await run("get_console_logs", args);
+      const lines = (res.logs ?? []).map((l) => `[${LOG_TYPE[l.type] ?? l.type}] ${l.message}`);
+      return lines.length ? lines.join("\n") : "sin logs";
     }
   );
 
-  server.tool(
+  tool(
     "generate_and_load_image",
-    "Generate an image/texture/photo from a text prompt and load it directly into Roblox Studio via EditableImage (no upload wait). Can apply to a Decal, Texture, MeshPart, ImageLabel, ImageButton, or create a new Part+Decal.",
+    "Genera una imagen/textura desde texto y la carga en Studio via EditableImage. Sin targetPath crea un Part con Decal.",
     {
-      prompt: z.string().describe("Visual description of the image/texture/photo to generate."),
-      size: z.number().int().min(64).max(512).default(256).describe("Square pixel resolution (64-512)."),
-      targetPath: z.string().optional().describe("Existing Decal, Texture, MeshPart, ImageLabel, ImageButton, or Part to apply onto. If omitted, creates a new Part with a Decal in Workspace."),
-      face: z.enum(["Top", "Bottom", "Front", "Back", "Left", "Right"]).default("Front").describe("Face when creating/updating a Decal or Texture."),
-      name: z.string().default("GeneratedImage").describe("Name for newly created Part/Decal."),
+      prompt: z.string(),
+      size: z.number().int().min(64).max(512).default(256),
+      targetPath: z.string().optional(),
+      face: face.default("Front"),
+      name: z.string().default("GeneratedImage"),
+      preview: z.boolean().default(false).describe("Devolver la imagen en la respuesta (gasta tokens)."),
     },
     async (args) => {
-      try {
-        const img = await generateImageFromPrompt(args.prompt, args.size);
-        const studioRes = await runStudio(
-          "load_editable_image",
-          {
-            width: img.width,
-            height: img.height,
-            rgbaBase64: img.rgbaBase64,
-            targetPath: args.targetPath,
-            face: args.face,
-            name: args.name,
-          },
-          30000
-        );
-        return {
-          content: [
-            { type: "image", data: img.previewPngBase64, mimeType: "image/png" },
-            {
-              type: "text",
-              text: JSON.stringify({ provider: img.provider, ...studioRes }, null, 2),
-            },
-          ],
-        };
-      } catch (err) {
-        return errorResult(err);
-      }
+      const img = await generateImageFromPrompt(args.prompt, args.size);
+      const res = await run(
+        "load_editable_image",
+        {
+          width: img.width,
+          height: img.height,
+          rgbaBase64: img.rgbaBase64,
+          targetPath: args.targetPath,
+          face: args.face,
+          name: args.name,
+        },
+        30000
+      );
+      const text = JSON.stringify(prune({ provider: img.provider, ...res }));
+      const content = [];
+      if (args.preview) content.push({ type: "image", data: img.previewPngBase64, mimeType: "image/png" });
+      content.push({ type: "text", text });
+      return { content };
     }
   );
 
-  server.tool(
+  tool(
     "load_image_from_url",
-    "Download a PNG/JPEG image from a URL and load it directly into Roblox Studio via EditableImage.",
+    "Descarga un PNG/JPEG y lo carga en Studio via EditableImage.",
     {
-      url: z.string().url().describe("Public PNG/JPEG image URL."),
-      size: z.number().int().min(64).max(512).default(256).describe("Target square size."),
-      targetPath: z.string().optional().describe("Target instance path, or omit to spawn a new Part+Decal."),
-      face: z.enum(["Top", "Bottom", "Front", "Back", "Left", "Right"]).default("Front"),
+      url: z.string().url(),
+      size: z.number().int().min(64).max(512).default(256),
+      targetPath: z.string().optional(),
+      face: face.default("Front"),
       name: z.string().default("LoadedImage"),
     },
     async (args) => {
-      try {
-        const img = await fetchImageFromUrl(args.url, args.size);
-        const studioRes = await runStudio(
-          "load_editable_image",
-          {
-            width: img.width,
-            height: img.height,
-            rgbaBase64: img.rgbaBase64,
-            targetPath: args.targetPath,
-            face: args.face,
-            name: args.name,
-          },
-          30000
-        );
-        return textResult(studioRes);
-      } catch (err) {
-        return errorResult(err);
-      }
+      const img = await fetchImageFromUrl(args.url, args.size);
+      return run(
+        "load_editable_image",
+        {
+          width: img.width,
+          height: img.height,
+          rgbaBase64: img.rgbaBase64,
+          targetPath: args.targetPath,
+          face: args.face,
+          name: args.name,
+        },
+        30000
+      );
     }
   );
 
-  server.tool(
+  tool(
     "create_mesh_from_obj",
-    "Build a 3D MeshPart directly inside Roblox Studio from Wavefront .obj text (or an .obj URL) using EditableMesh.",
+    "Crea un MeshPart desde texto .obj (objText) o URL (objUrl) usando EditableMesh.",
     {
-      objText: z.string().optional().describe("Raw Wavefront .obj content (v, vt, vn, f lines)."),
-      objUrl: z.string().url().optional().describe("URL to a .obj file if not passing objText."),
-      name: z.string().default("GeneratedMesh").describe("Name of the created MeshPart."),
-      parentPath: z.string().default("Workspace").describe("Parent path in Studio."),
-      position: z.array(z.number()).length(3).default([0, 5, 0]).describe("Spawn [x, y, z] position."),
-      scale: z.number().default(1).describe("Uniform scale multiplier."),
-      color: z.array(z.number()).length(3).optional().describe("Optional [r, g, b] 0-255 color."),
-      material: z.string().optional().describe("Optional Material name, e.g. 'SmoothPlastic', 'Metal'."),
-    },
-    async (args) => {
-      try {
-        let rawObj = args.objText;
-        if (!rawObj && args.objUrl) {
-          const res = await fetch(args.objUrl, { signal: AbortSignal.timeout(15000) });
-          if (!res.ok) throw new Error(`Failed to fetch OBJ (${res.status})`);
-          rawObj = await res.text();
-        }
-        if (!rawObj) {
-          throw new Error("Provide either objText or objUrl");
-        }
-        const parsed = parseObj(rawObj, args.scale);
-        const studioRes = await runStudio(
-          "create_editable_mesh",
-          {
-            ...parsed,
-            name: args.name,
-            parentPath: args.parentPath,
-            position: args.position,
-            color: args.color,
-            material: args.material,
-          },
-          30000
-        );
-        return textResult({ stats: parsed.stats, ...studioRes });
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
-  );
-
-  server.tool(
-    "search_toolbox",
-    "Search the Roblox Creator Store for models, meshes, audio SFX/music, decals, or plugins.",
-    {
-      query: z.string().describe("Search keywords."),
-      assetType: z.enum(["Model", "Audio", "MeshPart", "Decal", "Plugin"]).default("Model"),
-      limit: z.number().int().min(1).max(20).default(8),
-    },
-    async (args) => {
-      try {
-        const results = await searchCreatorStore(args.query, args.assetType, args.limit);
-        return textResult(results);
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
-  );
-
-  server.tool(
-    "insert_asset",
-    "Insert a Roblox Creator Store asset by ID into Studio (Model, Mesh, Decal, Sound, etc.).",
-    {
-      assetId: z.number().int().positive().describe("Numeric Roblox Asset ID."),
+      objText: z.string().optional(),
+      objUrl: z.string().url().optional(),
+      name: z.string().default("GeneratedMesh"),
       parentPath: z.string().default("Workspace"),
-      position: z.array(z.number()).length(3).optional().describe("Optional [x, y, z] position for inserted models/parts."),
+      position: vec3.default([0, 5, 0]),
+      scale: z.number().default(1),
+      color: vec3.optional(),
+      material: z.string().optional(),
+    },
+    async (args) => {
+      let raw = args.objText;
+      if (!raw && args.objUrl) {
+        const res = await fetch(args.objUrl, { signal: AbortSignal.timeout(15000) });
+        if (!res.ok) throw new Error(`No se pudo bajar el OBJ (${res.status})`);
+        raw = await res.text();
+      }
+      if (!raw) throw new Error("Falta objText u objUrl");
+      const parsed = parseObj(raw, args.scale);
+      const res = await run(
+        "create_editable_mesh",
+        {
+          ...parsed,
+          name: args.name,
+          parentPath: args.parentPath,
+          position: args.position,
+          color: args.color,
+          material: args.material,
+        },
+        30000
+      );
+      return { ...res, tris: parsed.stats.triangleCount };
+    }
+  );
+
+  tool(
+    "search_toolbox",
+    "Busca en el Creator Store (Model, Audio, MeshPart, Decal, Plugin).",
+    {
+      query: z.string(),
+      assetType: z.enum(["Model", "Audio", "MeshPart", "Decal", "Plugin"]).default("Model"),
+      limit: z.number().int().min(1).max(20).default(5),
+    },
+    async (args) => {
+      const results = await searchCreatorStore(args.query, args.assetType, args.limit);
+      return results.length
+        ? results.map((r) => `${r.id} | ${r.name ?? "?"} | ${r.creator ?? "?"}`).join("\n")
+        : "sin resultados";
+    }
+  );
+
+  tool(
+    "insert_asset",
+    "Inserta un asset del Creator Store por ID.",
+    {
+      assetId: z.number().int().positive(),
+      parentPath: z.string().default("Workspace"),
+      position: vec3.optional(),
       name: z.string().optional(),
     },
-    async (args) => {
-      try {
-        return textResult(await runStudio("insert_asset", args, 30000));
-      } catch (err) {
-        return errorResult(err);
-      }
-    }
+    (args) => run("insert_asset", args, 30000)
   );
 
-  server.tool(
+  tool(
     "batch",
-    "Run several Studio actions in ONE round trip (much faster than separate calls). Steps run in order inside Studio; each step is { action, args } using the same args as the matching individual tool.",
+    "Varias acciones de Studio en UNA llamada. Cada paso {action,args} usa los args de la tool equivalente.",
     {
       steps: z
         .array(
@@ -551,14 +468,11 @@ export function registerStudioTools(server, bridge) {
         )
         .min(1)
         .max(40),
-      stopOnError: z.boolean().default(true).describe("Stop at the first failing step."),
+      stopOnError: z.boolean().default(true),
     },
     async (args) => {
-      try {
-        return textResult(await runStudio("batch", args, 45000));
-      } catch (err) {
-        return errorResult(err);
-      }
+      const res = await run("batch", args, 45000);
+      return (res.results ?? []).map((r) => (r.ok ? (prune(r.result) ?? "ok") : { error: r.error }));
     }
   );
 }
