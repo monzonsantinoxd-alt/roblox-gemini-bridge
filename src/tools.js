@@ -519,4 +519,46 @@ export function registerStudioTools(server, bridge) {
       }
     }
   );
+
+  server.tool(
+    "batch",
+    "Run several Studio actions in ONE round trip (much faster than separate calls). Steps run in order inside Studio; each step is { action, args } using the same args as the matching individual tool.",
+    {
+      steps: z
+        .array(
+          z.object({
+            action: z.enum([
+              "set_camera",
+              "raycast",
+              "get_tree",
+              "inspect_instance",
+              "create_instance",
+              "set_properties",
+              "delete_instance",
+              "clone_or_move",
+              "terrain_edit",
+              "set_lighting",
+              "script_read",
+              "script_write",
+              "script_patch",
+              "script_search",
+              "execute_luau",
+              "get_console_logs",
+              "insert_asset",
+            ]),
+            args: z.record(z.any()).default({}),
+          })
+        )
+        .min(1)
+        .max(40),
+      stopOnError: z.boolean().default(true).describe("Stop at the first failing step."),
+    },
+    async (args) => {
+      try {
+        return textResult(await runStudio("batch", args, 45000));
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
 }
