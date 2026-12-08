@@ -3,31 +3,24 @@ import { spawn } from "node:child_process";
 import { parseObj } from "../src/objParser.js";
 import { renderMapGridToPng } from "../src/imageProcessor.js";
 
-// 1. Test OBJ parser
-const cubeObj = `
-v 0 0 0
-v 1 0 0
-v 1 1 0
-v 0 1 0
-f 1 2 3 4
-`;
-const parsed = parseObj(cubeObj, 2);
+// 1. OBJ parser
+const parsed = parseObj("v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4\n", 2);
 assert.equal(parsed.stats.vertexCount, 4);
 assert.equal(parsed.stats.triangleCount, 2);
 assert.deepEqual(parsed.vertices[1], [2, 0, 0]);
 console.log("PASS: objParser");
 
-// 2. Test map PNG renderer
+// 2. Map PNG renderer
 const rgb = Buffer.from([255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]).toString("base64");
-const pngB64 = renderMapGridToPng(2, 2, rgb, 2);
-const pngBuf = Buffer.from(pngB64, "base64");
+const pngBuf = Buffer.from(renderMapGridToPng(2, 2, rgb, 2), "base64");
 assert.equal(pngBuf[0], 0x89);
 assert.equal(pngBuf[1], 0x50);
 console.log("PASS: renderMapGridToPng");
 
-// 3. Test live server + MCP initialize + tools/list
+// 3. Live server
 const port = 3987;
 const token = "test-secret-123";
+const base = `http://127.0.0.1:${port}`;
 const child = spawn(process.execPath, ["src/server.js"], {
   env: { ...process.env, PORT: String(port), BRIDGE_TOKEN: token },
   stdio: ["ignore", "pipe", "pipe"],
@@ -44,37 +37,99 @@ await new Promise((resolve, reject) => {
   child.stderr.on("data", (d) => process.stderr.write(d));
 });
 
+const mcpHeaders = {
+  "Content-Type": "application/json",
+  Accept: "application/json, text/event-stream",
+};
+const rpc = (id, method, params = {}) =>
+  fetch(`${base}/mcp`, {
+    method: "POST",
+    headers: mcpHeaders,
+    body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+  });
+const poll = (signal) =>
+  fetch(`${base}/plugin/poll`, { headers: { "X-Bridge-Token": token }, signal });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 try {
-  const healthRes = await fetch(`http://127.0.0.1:${port}/health`);
-  assert.equal(healthRes.status, 200);
-  const health = await healthRes.json();
+  const health = await (await fetch(`${base}/health`)).json();
   assert.equal(health.ok, true);
   console.log("PASS: /health");
 
-  const unauthRes = await fetch(`http://127.0.0.1:${port}/plugin/poll`);
-  assert.equal(unauthRes.status, 401);
+  assert.equal((await fetch(`${base}/plugin/poll`)).status, 401);
   console.log("PASS: /plugin/poll auth guard");
 
-  const mcpRes = await fetch(`http://127.0.0.1:${port}/mcp`, {
+  const listRes = await rpc(1, "tools/list");
+  assert.equal(listRes.status, 200);
+  assert.ok((listRes.headers.get("content-type") || "").includes("application/json"));
+  const listText = await listRes.text();
+  for (const t of ["capture_map_view", "create_mesh_from_obj", "generate_and_load_image", "execute_luau", "batch"]) {
+    assert.ok(listText.includes(t), `Expected tool ${t}`);
+  }
+  console.log("PASS: /mcp tools/list (plain JSON response)");
+
+  const aliasRes = await fetch(`${base}/`, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json, text/event-stream",
-    },
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "tools/list",
-      params: {},
-    }),
+    headers: mcpHeaders,
+    body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
   });
-  assert.equal(mcpRes.status, 200);
-  const mcpText = await mcpRes.text();
-  assert.ok(mcpText.includes("capture_map_view"), "Expected capture_map_view tool");
-  assert.ok(mcpText.includes("create_mesh_from_obj"), "Expected create_mesh_from_obj tool");
-  assert.ok(mcpText.includes("generate_and_load_image"), "Expected generate_and_load_image tool");
-  assert.ok(mcpText.includes("execute_luau"), "Expected execute_luau tool");
-  console.log("PASS: /mcp tools/list");
+  assert.equal(aliasRes.status, 200);
+  assert.ok((await aliasRes.text()).includes("execute_luau"));
+  console.log("PASS: POST / alias serves MCP");
+
+  assert.equal((await fetch(`${base}/mcp`)).status, 405);
+  console.log("PASS: GET /mcp returns 405 (no hanging SSE stream)");
+
+  // Not connected -> fast error, no hang
+  const t0 = Date.now();
+  const offline = await (await rpc(3, "tools/call", { name: "get_tree", arguments: {} })).json();
+  assert.ok(offline.result.isError, "Expected isError when plugin offline");
+  assert.ok(Date.now() - t0 < 2000, "Offline error must be immediate");
+  console.log("PASS: offline call fails fast");
+
+  // Stale waiter: first poll aborted, second poll must receive the command
+  const abortA = new AbortController();
+  const pollA = poll(abortA.signal).catch(() => null);
+  await sleep(150);
+  abortA.abort();
+  await pollA;
+  await sleep(100);
+  const pollB = poll();
+  await sleep(150);
+
+  const callPromise = rpc(4, "tools/call", { name: "get_tree", arguments: { path: "Workspace", depth: 1 } });
+  const polled = await (await pollB).json();
+  assert.equal(polled.commands.length, 1);
+  assert.equal(polled.commands[0].action, "get_tree");
+  console.log("PASS: command delivered after aborted poll (no lost commands)");
+
+  const resultRes = await fetch(`${base}/plugin/result`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Bridge-Token": token },
+    body: JSON.stringify({ id: polled.commands[0].id, ok: true, result: { name: "Workspace" } }),
+  });
+  assert.equal((await resultRes.json()).acknowledged, true);
+  const call = await (await callPromise).json();
+  assert.ok(JSON.stringify(call).includes("Workspace"));
+  console.log("PASS: full MCP -> plugin -> MCP round trip");
+
+  // batch round trip
+  const pollC = poll();
+  await sleep(150);
+  const batchPromise = rpc(5, "tools/call", {
+    name: "batch",
+    arguments: { steps: [{ action: "get_tree", args: {} }, { action: "get_console_logs", args: {} }] },
+  });
+  const batchCmd = (await (await pollC).json()).commands[0];
+  assert.equal(batchCmd.action, "batch");
+  assert.equal(batchCmd.args.steps.length, 2);
+  await fetch(`${base}/plugin/result`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Bridge-Token": token },
+    body: JSON.stringify({ id: batchCmd.id, ok: true, result: { results: [{ ok: true }, { ok: true }] } }),
+  });
+  assert.ok(JSON.stringify(await (await batchPromise).json()).includes("results"));
+  console.log("PASS: batch tool round trip");
 } finally {
   child.kill();
 }
